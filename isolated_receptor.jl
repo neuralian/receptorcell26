@@ -9,22 +9,30 @@ using Triangulate
 using VoronoiFVM
 
 # ── Geometry constants (all lengths in μm) ────────────────────────────────────
+# The cell is a flask / truncated cone: a wide basal (bottom) end and a narrow
+# apical (top) end, so the flat apical membrane patch has 1/5 the area of the
+# flat basal membrane patch.  Since area ∝ r², r_apical = r_basal · √(1/5).
 const receptor_height   = 15.0
-const receptor_diameter = 4.0
+const basal_diameter    = 4.0            # wide (basal) end diameter
 const bevel_radius      = 0.5
 const n_bevel           = 8
+const apical_area_ratio = 1 / 5          # area(apical membrane) / area(basal membrane)
 
-const R = receptor_diameter / 2
 const H = receptor_height
 
-@assert bevel_radius > 0 && bevel_radius < R "bevel_radius must be in (0, receptor_diameter/2)"
+# Basal (wide) end: outer radius and flat membrane-patch radius
+const R_bottom = basal_diameter / 2
+const r_basal  = R_bottom - bevel_radius
+
+# Apical (narrow) end: patch radius set so area_apical = apical_area_ratio · area_basal
+const r_apical = r_basal * sqrt(apical_area_ratio)
+const R_top    = r_apical + bevel_radius
+
+const R_mid    = (R_top + R_bottom) / 2  # lateral-wall radius at mid-height (seeding)
+
+@assert 0 < bevel_radius < R_top "bevel_radius must be in (0, R_top)"
 @assert 2 * bevel_radius < H "bevel_radius too large relative to receptor_height"
-
-r_apical = R - bevel_radius
-r_basal  = R - bevel_radius
-
-@assert 0 < r_apical <= R - bevel_radius "r_apical must be in (0, R - bevel_radius]"
-@assert 0 < r_basal  <= R - bevel_radius "r_basal must be in (0, R - bevel_radius]"
+@assert 0 < r_apical < r_basal "apical patch must be narrower than basal patch"
 
 # ── Surface region tags ───────────────────────────────────────────────────────
 const REGION_NAMES = [
@@ -47,9 +55,10 @@ const REGION_COLORS = Dict(
 )
 region_id(tag::Symbol) = findfirst(==(tag), REGION_NAMES)
 
-# ── Membrane electrical parameters (Clusin & Bennett, 1977) ──────────────────
-const R_apical_total = 38.0e9   # Ω
-const R_basal_total  = 1.1e9    # Ω
+# ── Membrane electrical parameters ────────────────────────────────────────────
+# Lumped total resistance across each flat membrane patch.
+const R_apical_total = 100.0e6  # Ω  (100 MΩ)
+const R_basal_total  = 25.0e6   # Ω  (25 MΩ)
 
 membrane_conductance(R_total, r) = 1 / (R_total * π * r^2)
 
@@ -88,13 +97,16 @@ const dielectric_factor  = 1.0e3
 @assert membrane_thickness < bevel_radius
 
 """
-    receptor_profile(; radius, height, bevel, z_top, ra, rb)
+    receptor_profile(; radius_top, radius_bottom, height, bevel, z_top, ra, rb)
 
 Meridian (r, z) profile traced from apical pole (r=0, z=z_top) to basal pole
-(r=0, z=z_top-height). Used directly as the 2D mesh boundary (no revolution).
+(r=0, z=z_top-height). The lateral wall slopes from `radius_top` (apical) to
+`radius_bottom` (basal), giving a truncated-cone / flask shape.  Used directly
+as the 2D mesh boundary (no revolution).
 Returns `(pts, tags)` where `tags[i]` labels the segment from `pts[i]` to `pts[i+1]`.
 """
-function receptor_profile(; radius = R, height = H, bevel = bevel_radius,
+function receptor_profile(; radius_top = R_top, radius_bottom = R_bottom,
+                            height = H, bevel = bevel_radius,
                             z_top = 0.0, ra = r_apical, rb = r_basal)
     b = bevel
     pts  = Tuple{Float64,Float64}[]
@@ -102,30 +114,30 @@ function receptor_profile(; radius = R, height = H, bevel = bevel_radius,
 
     push!(pts, (0.0, z_top))
 
-    if ra < radius - b - 1e-9
-        push!(pts, (ra,        z_top)); push!(tags, :apical_membrane)
-        push!(pts, (radius - b, z_top)); push!(tags, :apical_cap)
+    if ra < radius_top - b - 1e-9
+        push!(pts, (ra,             z_top)); push!(tags, :apical_membrane)
+        push!(pts, (radius_top - b, z_top)); push!(tags, :apical_cap)
     else
-        push!(pts, (radius - b, z_top)); push!(tags, :apical_membrane)
+        push!(pts, (radius_top - b, z_top)); push!(tags, :apical_membrane)
     end
 
-    ctop = (radius - b, z_top - b)
+    ctop = (radius_top - b, z_top - b)
     for k in 1:n_bevel
         θ = (π / 2) * (1 - k / n_bevel)
         push!(pts, (ctop[1] + b * cos(θ), ctop[2] + b * sin(θ)))
         push!(tags, :apical_bevel)
     end
 
-    push!(pts, (radius, z_top - (height - b))); push!(tags, :lateral)
+    push!(pts, (radius_bottom, z_top - (height - b))); push!(tags, :lateral)
 
-    cbot = (radius - b, z_top - (height - b))
+    cbot = (radius_bottom - b, z_top - (height - b))
     for k in 1:n_bevel
         θ = -(π / 2) * (k / n_bevel)
         push!(pts, (cbot[1] + b * cos(θ), cbot[2] + b * sin(θ)))
         push!(tags, :basal_bevel)
     end
 
-    if rb < radius - b - 1e-9
+    if rb < radius_bottom - b - 1e-9
         push!(pts, (rb,  z_top - height)); push!(tags, :basal_cap)
         push!(pts, (0.0, z_top - height)); push!(tags, :basal_membrane)
     else
@@ -139,13 +151,15 @@ end
 profile, tags = receptor_profile()
 
 inner_profile, _ = receptor_profile(
-    radius = R             - membrane_thickness,
-    height = H             - 2membrane_thickness,
-    bevel  = bevel_radius  - membrane_thickness,
-    z_top  = -membrane_thickness,
+    radius_top    = R_top    - membrane_thickness,
+    radius_bottom = R_bottom - membrane_thickness,
+    height        = H        - 2membrane_thickness,
+    bevel         = bevel_radius - membrane_thickness,
+    z_top         = -membrane_thickness,
 )
 
-println("Receptor cell: diameter=$(receptor_diameter) μm, height=$(receptor_height) μm, bevel=$(bevel_radius) μm")
+println("Receptor cell (truncated cone): apical Ø=$(round(2r_apical,digits=3)) μm, ",
+        "basal Ø=$(basal_diameter) μm, height=$(receptor_height) μm, bevel=$(bevel_radius) μm")
 println("Membrane patches: r_apical=$(r_apical) μm, r_basal=$(r_basal) μm")
 
 membrane = membrane_parameters(r_apical, r_basal)
@@ -284,10 +298,10 @@ cellregion!(builder, CELLREGION_BASAL_SHELL);      maxvolume!(builder, maxvol_sh
 regionpoint!(builder, r_basal / 2, -(H - membrane_thickness / 2))
 
 cellregion!(builder, CELLREGION_DIELECTRIC_SHELL); maxvolume!(builder, maxvol_shell)
-regionpoint!(builder, R - membrane_thickness / 2, -H / 2)
+regionpoint!(builder, R_mid - membrane_thickness / 2, -H / 2)
 
 cellregion!(builder, CELLREGION_SEAWATER);         maxvolume!(builder, maxvol_seawater)
-regionpoint!(builder, R + (domain_radius - R) / 2, -H / 2)
+regionpoint!(builder, R_bottom + (domain_radius - R_bottom) / 2, -H / 2)
 
 println()
 println("Building 2D axisymmetric mesh with Triangulate...")
@@ -397,6 +411,25 @@ function plot_rz_field(vol_grid, sol, profile; n_field_lines = 12, field_step = 
         push!(node_tris[conn[3, k]], k)
     end
 
+    # Barycentric weights of (r,z) within triangle `tri`, or `nothing` if outside.
+    # Used to interpolate potential AND gradients linearly within each triangle:
+    # nearest-node shading gives piecewise-constant patches that both kink
+    # streamlines and (under a high-contrast colormap) show as triangular blocks;
+    # barycentric interpolation makes both the potential and field C0-continuous.
+    function bary_in(tri, r, z)
+        i1 = conn[1, tri]; i2 = conn[2, tri]; i3 = conn[3, tri]
+        r1, z1 = coord[1, i1], coord[2, i1]
+        r2, z2 = coord[1, i2], coord[2, i2]
+        r3, z3 = coord[1, i3], coord[2, i3]
+        denom = (z2 - z3) * (r1 - r3) + (r3 - r2) * (z1 - z3)
+        abs(denom) < 1e-14 && return nothing
+        λ1 = ((z2 - z3) * (r - r3) + (r3 - r2) * (z - z3)) / denom
+        λ2 = ((z3 - z1) * (r - r3) + (r1 - r3) * (z - z3)) / denom
+        λ3 = 1 - λ1 - λ2
+        (λ1 >= -1e-8 && λ2 >= -1e-8 && λ3 >= -1e-8) || return nothing
+        return (λ1, λ2, λ3, i1, i2, i3)
+    end
+
     Vg   = Matrix{Float32}(undef, nr_g, nz_g)
     Er_g = Matrix{Float32}(undef, nr_g, nz_g)
     Ez_g = Matrix{Float32}(undef, nr_g, nz_g)
@@ -406,30 +439,26 @@ function plot_rz_field(vol_grid, sol, profile; n_field_lines = 12, field_step = 
         @. d2 = (rs - r)^2 + (zs - z)^2
         kn   = argmin(d2)
 
-        # Barycentric search: interpolate potential AND gradients linearly within
-        # each triangle.  Nearest-node for gradients creates a piecewise-constant
-        # field that kinks streamlines at every Voronoi boundary; barycentric
-        # interpolation makes the field C0-continuous and streamlines smooth.
-        found = false
+        # Fast path: triangles incident to the nearest node.  This misses points
+        # whose containing triangle touches none of the nearest node's cells (at
+        # mesh-size transitions / skinny triangles), so on a miss fall back to a
+        # global triangle scan before nearest-node.  Skipping the scan leaves flat
+        # nearest-node patches that read as triangular artifacts under :rainbow.
+        hit = nothing
         for tri in node_tris[kn]
-            i1 = conn[1, tri]; i2 = conn[2, tri]; i3 = conn[3, tri]
-            r1, z1 = coord[1, i1], coord[2, i1]
-            r2, z2 = coord[1, i2], coord[2, i2]
-            r3, z3 = coord[1, i3], coord[2, i3]
-            denom = (z2 - z3) * (r1 - r3) + (r3 - r2) * (z1 - z3)
-            abs(denom) < 1e-14 && continue
-            λ1 = ((z2 - z3) * (r - r3) + (r3 - r2) * (z - z3)) / denom
-            λ2 = ((z3 - z1) * (r - r3) + (r1 - r3) * (z - z3)) / denom
-            λ3 = 1 - λ1 - λ2
-            if λ1 >= -1e-8 && λ2 >= -1e-8 && λ3 >= -1e-8
-                Vg[ir, iz]  = Float32(λ1 * vs[i1]  + λ2 * vs[i2]  + λ3 * vs[i3])
-                Er_g[ir,iz] = Float32(λ1 * (-Gr[i1]) + λ2 * (-Gr[i2]) + λ3 * (-Gr[i3]))
-                Ez_g[ir,iz] = Float32(λ1 * (-Gz[i1]) + λ2 * (-Gz[i2]) + λ3 * (-Gz[i3]))
-                found = true
-                break
+            hit = bary_in(tri, r, z); hit !== nothing && break
+        end
+        if hit === nothing
+            for tri in 1:num_cells(vol_grid)
+                hit = bary_in(tri, r, z); hit !== nothing && break
             end
         end
-        if !found   # boundary fallback: nearest node
+        if hit !== nothing
+            λ1, λ2, λ3, i1, i2, i3 = hit
+            Vg[ir, iz]  = Float32(λ1 * vs[i1]    + λ2 * vs[i2]    + λ3 * vs[i3])
+            Er_g[ir,iz] = Float32(λ1 * (-Gr[i1]) + λ2 * (-Gr[i2]) + λ3 * (-Gr[i3]))
+            Ez_g[ir,iz] = Float32(λ1 * (-Gz[i1]) + λ2 * (-Gz[i2]) + λ3 * (-Gz[i3]))
+        else   # point outside the mesh (domain corners): nearest node
             Vg[ir, iz]  = Float32(vs[kn])
             Er_g[ir,iz] = Float32(-Gr[kn])
             Ez_g[ir,iz] = Float32(-Gz[kn])
@@ -445,8 +474,8 @@ function plot_rz_field(vol_grid, sol, profile; n_field_lines = 12, field_step = 
     # ── Plot ──────────────────────────────────────────────────────────────────
     fig = Figure(size = (900, 750))
     ax  = Axis(fig[1, 1]; xlabel = "x (μm)", ylabel = "z (μm)", aspect = DataAspect(),
-        title = "Potential (V) and electric field — 2D axisymmetric solution")
-    hm  = heatmap!(ax, x_g, z_g, V_full; colormap = :viridis, colorrange = (vmin, vmax))
+        title = "Receptor Cell in Seawater")
+    hm  = heatmap!(ax, x_g, z_g, V_full; colormap = :rainbow, colorrange = (vmin, vmax))
     Colorbar(fig[1, 2], hm; label = "V")
 
     # ── Electric field lines  E = −∇φ ────────────────────────────────────────
@@ -566,4 +595,4 @@ println("Sanity check: apical_ΔV - basal_ΔV = ",
         "$(round((apical.ΔV_center - basal.ΔV_center)*1e6, digits=2)) μV",
         "  (should ≈ V_lumen_ref = $(V_lumen_ref*1e6) μV, modulo small bulk drops)")
         
-    save(fig, "receptor_potential_fieldlines.png")
+    save("receptor_potential_fieldlines.png", fig)
