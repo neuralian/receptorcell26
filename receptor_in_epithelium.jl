@@ -8,37 +8,61 @@ using SimplexGridFactory
 using Triangulate
 using VoronoiFVM
 
-# ── Geometry constants (all lengths in μm) ────────────────────────────────────
-# The cell is a flask / truncated cone: a wide basal (bottom) end and a narrow
-# apical (top) end, so the flat apical membrane patch has 1/5 the area of the
-# flat basal membrane patch.  Since area ∝ r², r_apical = r_basal · √(1/5).
+# ══════════════════════════════════════════════════════════════════════════════
+# GLOBAL SWITCHES — set these two; everything else follows
+# ══════════════════════════════════════════════════════════════════════════════
+# An @enum (rather than a Symbol) so that a mistyped species is a load-time error
+# instead of silently falling through to the default branch.
+@enum SpeciesKind Shark Placozoan
+
+const Species    = Placozoan    # Shark | Placozoan
+const Epithelium = true     # true  → sheet carries the species' areal resistance
+                            # false → sheet is transparent (plain seawater)
+
+# Resulting epithelium (resolved in the "Active epithelium" block below):
+#   Epithelium=false → transparent (plain seawater), either species
+#   Shark     + true → shark_epithelial_resistance      (10 kΩ·cm², a tight sheet)
+#   Placozoan + true → placozoan_epithelium_resistance  (MATCHED to the cell's own
+#                      transcellular resistance, so the sheet is electrically
+#                      uniform: current is neither drawn into nor deflected around
+#                      the receptor, and J stays vertical)
 #
-# The cell is embedded in an EPITHELIUM: a high-resistance ("dielectric") sheet
-# filling the annulus around the cell between z = -H (basal) and z = 0 (apical),
-# from the cell's lateral surface out to the edge of the scene.  It stands in for
-# the surrounding epithelial cells / tight junctions and forces the applied
-# transepithelial current through the receptor cell rather than around it.
+# Species currently switches cell geometry and the epithelium; future versions
+# will also switch the membrane resistances.
+
+# ── Geometry constants (all lengths in μm) ────────────────────────────────────
+# Cell shape is species-specific:
+#   Shark     — flask / truncated cone, 5 μm apical widening to 10 μm basal
+#   Placozoan — cylinder, 5 μm at both ends
+#
+# The cell is embedded in an EPITHELIUM: a sheet filling the annulus around the
+# cell between z = -H (basal) and z = 0 (apical), from the cell's lateral surface
+# out to the edge of the scene.  It stands in for the surrounding epithelial cells
+# / tight junctions.  For the shark it is highly resistive and so funnels the
+# applied transepithelial current through the receptor; for Placozoa it is matched
+# to the cell, so the current stays uniform and vertical.
 const receptor_height   = 15.0
-const basal_diameter    = 4.0            # wide (basal) end diameter
 const bevel_radius      = 0.5
 const n_bevel           = 8
-const apical_area_ratio = 1 / 5          # area(apical membrane) / area(basal membrane)
 
 const H = receptor_height
 
-# Basal (wide) end: outer radius and flat membrane-patch radius
-const R_bottom = basal_diameter / 2
-const r_basal  = R_bottom - bevel_radius
+const apical_diameter = Species == Shark ?  5.0 : 5.0     # μm
+const basal_diameter  = Species == Shark ? 10.0 : 5.0     # μm
 
-# Apical (narrow) end: patch radius set so area_apical = apical_area_ratio · area_basal
-const r_apical = r_basal * sqrt(apical_area_ratio)
-const R_top    = r_apical + bevel_radius
+const R_top    = apical_diameter / 2      # outer radius, apical (top) end
+const R_bottom = basal_diameter  / 2      # outer radius, basal (bottom) end
+const r_apical = R_top    - bevel_radius  # flat apical membrane patch radius
+const r_basal  = R_bottom - bevel_radius  # flat basal  membrane patch radius
 
-const R_mid    = (R_top + R_bottom) / 2  # lateral-wall radius at mid-height (seeding)
+const R_mid    = (R_top + R_bottom) / 2   # lateral-wall radius at mid-height (seeding)
+
+# Derived (this used to be the input): area(apical) / area(basal)
+const apical_area_ratio = (r_apical / r_basal)^2
 
 @assert 0 < bevel_radius < R_top "bevel_radius must be in (0, R_top)"
 @assert 2 * bevel_radius < H "bevel_radius too large relative to receptor_height"
-@assert 0 < r_apical < r_basal "apical patch must be narrower than basal patch"
+@assert 0 < r_apical <= r_basal "apical patch must not be wider than the basal patch"
 
 # ── Surface region tags ───────────────────────────────────────────────────────
 const REGION_NAMES = [
@@ -82,11 +106,24 @@ function membrane_parameters(r_apical, r_basal)
 end
 
 # ── Applied field / domain ────────────────────────────────────────────────────
-const z_ref_depth   = 10.0
-const z_ref         = -H - z_ref_depth
-const z_lumen_ref   = 25.0
+# Ground (0 V) reference plane, `z_ref_depth` below the BASAL face of the
+# epithelium (which sits at z = -H).  The solved/plotted domain runs from this
+# plane up to the upper voltage reference plane at z = z_lumen_ref.
+const z_ref_depth   = 5.0
+const z_ref         = -H - z_ref_depth     # = -20 μm  (ground plane)
+const z_lumen_ref   = 25.0                 #           (lumen voltage reference)
 const V_lumen_ref   = -100e-6    # V, negative → E field points +z
-const domain_radius = 25.0
+
+# Receptors tile the epithelium, so model ONE cell of a periodic array rather than
+# an isolated cell in an unbounded sheet.  This is an axisymmetric model, so a true
+# Cartesian row of cells cannot be represented exactly; the standard equivalent is
+# the unit-cell (Wigner–Seitz) approximation — replace the polygonal tile by a disc
+# of the same area, so each cell owns a disc of radius cell_spacing/2.  By symmetry
+# no current crosses the mid-plane between neighbours, i.e. J_r = 0 at
+# r = domain_radius.  That is exactly the natural (zero-flux) condition the lateral
+# boundary already carries — see `bcondition!` — so J is purely vertical there.
+const cell_spacing  = 20.0                 # centre-to-centre receptor spacing (μm)
+const domain_radius = cell_spacing / 2     # x ∈ [-10, +10] μm
 
 # ── Bulk resistivities ────────────────────────────────────────────────────────
 const rho_cytoplasm_Ωcm = 40.0
@@ -96,6 +133,50 @@ const rho_cytoplasm  = rho_cytoplasm_Ωcm * CM_TO_UM
 const rho_seawater   = rho_seawater_Ωcm  * CM_TO_UM
 const sigma_cytoplasm = 1 / rho_cytoplasm
 const sigma_seawater  = 1 / rho_seawater
+
+# ── Epithelium resistance — THE barrier knob ──────────────────────────────────
+# Epithelia are characterised by their AREAL (transepithelial) resistance in
+# Ω·cm², so that is the natural unit to specify.  The bulk resistivity the solver
+# needs follows from the sheet thickness (the slab spans z = -H … 0):
+#     ρ [Ω·cm] = R_areal [Ω·cm²] / thickness [cm]
+#
+# Named values to swap between:
+const shark_epithelial_resistance = 1.0e4   # Ω·cm²  elasmobranch epithelium, 10 kΩ·cm²
+const insulating_epithelium       = 1.5e5   # Ω·cm²  near-perfect barrier (former default)
+const transparent_epithelium      = rho_seawater_Ωcm * (H / CM_TO_UM)   # Ω·cm² ≡ seawater
+
+# Placozoan: sheet MATCHED to the receptor's own transcellular resistance, so the
+# composite epithelium is electrically uniform — no conductivity contrast, hence
+# no current drawn into or deflected around the cell, and J stays vertical.
+# Referred to the cell footprint: (R_apical + R_basal)·A_patch + ρ_cyto·H.
+# (The cell's insulating lateral wall blocks radial current, so matching the
+# *total* column resistance is what makes the current uniform, even though the
+# potential profile down a cell column differs from one down the sheet.)
+const A_patch_cm2 = π * r_apical^2 / 1e8                # cm²  (μm² → cm²)
+const placozoan_epithelium_resistance =
+    (R_apical_total + R_basal_total) * A_patch_cm2 +
+    rho_cytoplasm_Ωcm * (H / CM_TO_UM)                  # Ω·cm²
+# With `transparent_epithelium` the sheet vanishes electrically (the z = 0 and
+# z = -H facets are interior interfaces carrying no condition, so they do not
+# impede flux) and the model reduces to an isolated cell — making
+# isolated_receptor.jl redundant.  To match that script exactly also set
+# `cell_spacing = 50.0`, since it uses domain_radius = 25 μm.
+
+# ── Active epithelium — resolved from the global switches at the top ──────────
+const R_epithelium_areal = !Epithelium              ? transparent_epithelium :
+                            Species == Shark        ? shark_epithelial_resistance :
+                                                      placozoan_epithelium_resistance
+
+const epithelium_is_transparent = R_epithelium_areal == transparent_epithelium
+const epithelium_is_matched     = Epithelium && Species == Placozoan
+const epithelium_label =
+    epithelium_is_transparent ? "transparent (seawater)" :
+    epithelium_is_matched     ? "matched/uniform, $(round(R_epithelium_areal, digits=1)) Ω·cm²" :
+                                "$(round(R_epithelium_areal/1e3, digits=1)) kΩ·cm²"
+
+const rho_epithelium_Ωcm = R_epithelium_areal / (H / CM_TO_UM)   # Ω·cm  (H is μm)
+const rho_epithelium     = rho_epithelium_Ωcm * CM_TO_UM
+const sigma_epithelium   = 1 / rho_epithelium
 
 # ── Membrane shell ────────────────────────────────────────────────────────────
 const membrane_thickness = 0.1   # μm
@@ -164,10 +245,19 @@ inner_profile, _ = receptor_profile(
     z_top         = -membrane_thickness,
 )
 
-println("Receptor cell (truncated cone): apical Ø=$(round(2r_apical,digits=3)) μm, ",
-        "basal Ø=$(basal_diameter) μm, height=$(receptor_height) μm, bevel=$(bevel_radius) μm")
-println("Membrane patches: r_apical=$(r_apical) μm, r_basal=$(r_basal) μm")
+println("Species = $(Species)   |   Epithelium switch = $(Epithelium)   |   ",
+        "sheet = $(epithelium_label)")
+println("Domain: z ∈ [$(z_ref), $(z_lumen_ref)] μm  (ground plane $(z_ref_depth) μm ",
+        "below the basal epithelium at z = $(-H))")
+println("Receptor cell ($(R_top ≈ R_bottom ? "cylinder" : "truncated cone")): ",
+        "apical Ø=$(apical_diameter) μm, basal Ø=$(basal_diameter) μm, ",
+        "height=$(receptor_height) μm, bevel=$(bevel_radius) μm")
+println("Membrane patches (flat faces, inset by the bevel): ",
+        "Ø_apical=$(2r_apical) μm, Ø_basal=$(2r_basal) μm ",
+        "→ area ratio apical/basal = $(round(apical_area_ratio, digits=3))")
 println("Epithelium barrier: z ∈ [$(-H), 0] μm, r ∈ [cell wall, $(domain_radius)] μm")
+println("Periodic array: receptor spacing $(cell_spacing) μm → unit cell r ≤ ",
+        "$(domain_radius) μm with zero radial current (J vertical) at the edge")
 
 membrane = membrane_parameters(r_apical, r_basal)
 println("Apical: R_total=$(R_apical_total/1e9) GΩ, area=$(round(membrane.area_apical,digits=3)) μm², ",
@@ -177,7 +267,7 @@ println("Basal:  R_total=$(R_basal_total/1e9) GΩ, area=$(round(membrane.area_ba
 
 # ── 2D profile visualization (meridian cross-section) ────────────────────────
 let
-    fig = Figure(size = (700, 700))
+    fig = Figure(size = (600, 600))
     ax  = Axis(fig[1, 1]; xlabel = "r (μm)", ylabel = "z (μm)", aspect = DataAspect(),
         title = "Receptor cell in epithelium — meridian profile")
 
@@ -228,15 +318,12 @@ rho_apical_shell     = (R_apical_total * membrane.area_apical) / membrane_thickn
 rho_basal_shell      = (R_basal_total  * membrane.area_basal)  / membrane_thickness
 rho_dielectric_shell = dielectric_factor * min(rho_apical_shell, rho_basal_shell)
 
-# Epithelium is a bulk dielectric barrier: same insulating resistivity as the
-# cell's lateral dielectric shell, so it is effectively non-conducting compared
-# to the through-cell path and to seawater.
-rho_epithelium = rho_dielectric_shell
-
+# NB: rho_epithelium / sigma_epithelium are set near the top of the script,
+# alongside the other bulk resistivities — they are an independent knob, no
+# longer tied to the cell's lateral dielectric shell.
 sigma_apical_shell     = 1 / rho_apical_shell
 sigma_basal_shell      = 1 / rho_basal_shell
 sigma_dielectric_shell = 1 / rho_dielectric_shell
-sigma_epithelium       = 1 / rho_epithelium
 
 sigma_by_region = [sigma_cytoplasm, sigma_apical_shell, sigma_basal_shell,
                    sigma_dielectric_shell, sigma_seawater, sigma_epithelium]
@@ -246,15 +333,34 @@ println("Shell / barrier resistivities:")
 println("  apical:     ρ=$(round(rho_apical_shell/CM_TO_UM/1e6,digits=1)) MΩ·cm")
 println("  basal:      ρ=$(round(rho_basal_shell/CM_TO_UM/1e6,digits=1)) MΩ·cm")
 println("  dielectric: ρ=$(round(rho_dielectric_shell/CM_TO_UM/1e6,digits=1)) MΩ·cm")
-println("  epithelium: ρ=$(round(rho_epithelium/CM_TO_UM/1e6,digits=1)) MΩ·cm")
+# Epithelium led by its areal (transepithelial) resistance, since that is both how
+# it is specified above and how epithelia are characterised (cf. TEER).
+# Real epithelia: ~10-100 Ω·cm² leaky, ~1-10 kΩ·cm² tight.
+println("  epithelium: R=$(round(rho_epithelium*H/1e8, sigdigits=4)) Ω·cm²",
+        "  (ρ=$(round(rho_epithelium/CM_TO_UM/1e6, digits=3)) MΩ·cm, ",
+        "$(round(rho_epithelium/rho_seawater, sigdigits=3))× seawater)")
+if epithelium_is_transparent
+    println("  → epithelium is TRANSPARENT (= seawater): this reduces to an ",
+            "isolated cell, i.e. isolated_receptor.jl")
+end
+if epithelium_is_matched
+    # Cross-check: the sheet should carry the same Ω·cm² as a cell column, so the
+    # composite epithelium is uniform and the current stays vertical.
+    R_cell_col = (R_apical_total + R_basal_total) * A_patch_cm2 +
+                 rho_cytoplasm_Ωcm * (H / CM_TO_UM)
+    println("  → MATCHED to the cell column ($(round(R_cell_col, digits=2)) Ω·cm²): ",
+            "uniform sheet, current stays vertical")
+end
 
 # ── Triangle area constraints (μm²) ──────────────────────────────────────────
 const maxvol_shell     = 0.002
 const maxvol_cytoplasm = 0.5
 # Fine bulk cells: the FE gradient is constant per triangle, so coarse seawater
-# elements make E (and hence the field lines) change direction in visible steps.
-const maxvol_seawater  = 2.0
-const maxvol_epithelium = 2.0
+# elements make E (and hence the current field) change direction in visible steps.
+# Scaled to the unit cell: at domain_radius = 5 μm these give ~7 elements across
+# the seawater width, where the old 2.0 would have left only 2-3.
+const maxvol_seawater  = 0.5
+const maxvol_epithelium = 0.5
 
 # ── Build 2D axisymmetric mesh ────────────────────────────────────────────────
 #
@@ -373,6 +479,11 @@ end
 function bcondition!(f, u, bnode, data)
     boundary_dirichlet!(f, u, bnode; species = 1, region = FACET_DOMAIN_TOP,    value = V_lumen_ref)
     boundary_dirichlet!(f, u, bnode; species = 1, region = FACET_DOMAIN_BOTTOM, value = 0.0)
+    # FACET_AXIS and FACET_DOMAIN_LATERAL are deliberately left unspecified: in the
+    # finite-volume discretisation that IS the natural zero-flux (Neumann) condition.
+    #   r = 0             → axisymmetry
+    #   r = domain_radius → symmetry mid-plane between neighbouring cells of the
+    #                       periodic array, so J_r = 0 and current runs vertically.
 end
 
 sys = VoronoiFVM.System(vol_grid; flux = flux!, bcondition = bcondition!,
@@ -383,8 +494,30 @@ sol = VoronoiFVM.solve(sys)
 println("Solve complete. Potential range: $(extrema(sol[1, :])) V")
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Visualize potential and electric field lines
+# Visualize potential and current density
 # ══════════════════════════════════════════════════════════════════════════════
+
+# ── Colour-scale knobs — EDIT HERE ────────────────────────────────────────────
+# These are the SINGLE source of truth: they are `plot_rz_field`'s keyword
+# defaults, and the call at the bottom of the file passes no colour arguments, so
+# changing a value here is all that is needed.  (Do not also pass these at the
+# call site — an explicitly passed keyword silently overrides the default.)
+#
+#   APICAL_SCALE    log10 (default) | identity (linear) | sqrt | log | log2
+#   APICAL_DECADES  decades below the peak that the log scale spans.
+#                   SMALLER ⇒ contrast concentrated at the apical membrane
+#                   (try 1.0–2.0); LARGER ⇒ more of the far lumen field.
+#   APICAL_MAX/MIN  explicit colour-range ends in volts; `nothing` ⇒ derived
+#                   (peak, and peak/10^APICAL_DECADES respectively).
+#   APICAL_REF      potential subtracted before scaling, so u = φ − ref ≥ 0.
+const APICAL_SCALE    = log10
+const APICAL_DECADES  = 1.0
+const APICAL_COLORMAP = :viridis
+const APICAL_REF      = V_lumen_ref
+const APICAL_MAX      = nothing
+const APICAL_MIN      = nothing
+const BASAL_COLORMAP  = :rainbow
+const SPLIT_Z         = 0.0
 
 """
     plot_rz_field(vol_grid, sol, profile; kwargs...)
@@ -422,15 +555,15 @@ insulating epithelium visibly vanishes while the much weaker seawater current st
 legible next to the concentrated cell current.  `n_arrow_x`/`n_arrow_z` set density.
 """
 function plot_rz_field(vol_grid, sol, profile;
-                        n_arrow_x = 21, n_arrow_z = 17, arrow_decades = 4.0,
-                        split_z         = 0.0,
-                        apical_scale    = log10,
-                        apical_decades  = 2.5,
-                        apical_colormap = :viridis,
-                        apical_ref      = V_lumen_ref,
-                        apical_max      = nothing,
-                        apical_min      = nothing,
-                        basal_colormap  = :rainbow)
+                        n_arrow_x = 11, n_arrow_z = 15, arrow_decades = 4.0,
+                        split_z         = SPLIT_Z,
+                        apical_scale    = APICAL_SCALE,
+                        apical_decades  = APICAL_DECADES,
+                        apical_colormap = APICAL_COLORMAP,
+                        apical_ref      = APICAL_REF,
+                        apical_max      = APICAL_MAX,
+                        apical_min      = APICAL_MIN,
+                        basal_colormap  = BASAL_COLORMAP)
     coord = vol_grid[Coordinates]
     rs    = coord[1, :]
     zs    = coord[2, :]
@@ -535,7 +668,12 @@ function plot_rz_field(vol_grid, sol, profile;
         Er_g[ir, iz] = -(Vs[irp, iz] - Vs[irm, iz]) / ((irp - irm) * dr_g)
         Ez_g[ir, iz] = -(Vs[ir, izp] - Vs[ir, izm]) / ((izp - izm) * dz_g)
     end
-    Er_g[1, :] .= 0.0            # E_r = 0 on the symmetry axis
+    # E_r = 0 on BOTH radial boundaries — each is an exact physical condition:
+    # the symmetry axis, and the periodic-array mid-plane at r = domain_radius
+    # (zero radial current).  Enforcing it makes J exactly vertical at x = ±15,
+    # rather than leaving the small residual of a one-sided difference there.
+    Er_g[1, :]    .= 0.0
+    Er_g[nr_g, :] .= 0.0
     Jr_g = sigma_s .* Er_g
     Jz_g = sigma_s .* Ez_g
 
@@ -580,17 +718,18 @@ function plot_rz_field(vol_grid, sol, profile;
             "$(round(u_top*1e6, digits = 4))] μV, scale=$(scale_label)",
             is_log ? ", $(apical_decades) decades" : "", ", cmap=$(apical_colormap)")
 
-    fig = Figure(size = (1020, 780))
+    fig = Figure(size = (800, 600))   # tall: x spans 10 μm, z spans 50 μm
     ax  = Axis(fig[1, 1]; xlabel = "x (μm)", ylabel = "z (μm)", aspect = DataAspect(),
-        title = "Receptor Cell in Epithelium",
-        subtitle = "z<$(split_z): potential (linear)   ·   z>$(split_z): φ − V_ref ($(scale_label))   ·   arrows: J = σE (length ∝ log|J|)")
+        title = "$(Species) receptor · epithelium: $(epithelium_label)",
+        subtitle = "z<0 linear · z>0 φ−V_ref ($(scale_label)) · arrows J=σE",
+        subtitlesize = 12)
     hm_lo = heatmap!(ax, x_g, z_g[1:iz0-1], V_lo;
                      colormap = basal_colormap, colorrange = lo_range)
     hm_hi = heatmap!(ax, x_g, z_g[iz0:end], U_hi;
                      colormap = apical_colormap, colorrange = (u_bot, u_top),
                      colorscale = apical_scale)
-    Colorbar(fig[1, 2], hm_lo; label = "V   (z < $(split_z))")
-    Colorbar(fig[1, 3], hm_hi; label = "φ − V_ref  (V, $(scale_label))   z > $(split_z)")
+    Colorbar(fig[1, 3], hm_lo; label = "V   (z < $(split_z))")
+    Colorbar(fig[1, 4], hm_hi; label = "φ − V_ref  (V, $(scale_label))   z > $(split_z)")
 
     # ── Current-density arrows  J = σE ───────────────────────────────────────
     # |J| spans ~6 decades (cytoplasm/seawater vs the insulating epithelium), so
@@ -610,7 +749,9 @@ function plot_rz_field(vol_grid, sol, profile;
         return jr, jz
     end
 
-    ax_x = range(-0.93 * domain_radius, 0.93 * domain_radius, length = n_arrow_x)
+    # Sample right out to ±domain_radius so the periodic-array symmetry is visible:
+    # the edge column of arrows must be exactly vertical.
+    ax_x = range(-domain_radius, domain_radius, length = n_arrow_x)
     ax_z = range(z_ref + 0.05 * (z_lumen_ref - z_ref),
                  z_lumen_ref - 0.05 * (z_lumen_ref - z_ref), length = n_arrow_z)
 
@@ -661,21 +802,33 @@ function plot_rz_field(vol_grid, sol, profile;
     lines!(ax, [ r_basal,   domain_radius], [-H, -H];   color = :white, linewidth = 1.5, linestyle = :dash)
     lines!(ax, [-r_basal,  -domain_radius], [-H, -H];   color = :white, linewidth = 1.5, linestyle = :dash)
 
+    # ── Potential profile along the axis (x = 0) ──────────────────────────────
+    # Uses the RAW (unsmoothed) grid column at r = 0.  Sharing/linking the z axis
+    # with the map lets each feature be read off at the depth where it occurs: the
+    # profile is flat in both baths and takes almost the whole drop in two steps,
+    # at the apical (z = 0) and basal (z = -H) membranes.
+    phi_axis = Vg[1, :] .* 1e6          # μV, along r = 0
+    ax_p = Axis(fig[1, 2]; xlabel = "φ along x=0  (μV)",
+                xlabelsize = 11, xticklabelsize = 9)
+    hlines!(ax_p, [0.0, -H]; color = :gray50, linestyle = :dash, linewidth = 1)
+    lines!(ax_p, phi_axis, collect(z_g); color = :black, linewidth = 1.6)
+    linkyaxes!(ax, ax_p)
+    ylims!(ax_p, z_ref, z_lumen_ref)   # linked, so this pins BOTH; without it the
+                                       # profile's autolimit padding blanks the map
+    hideydecorations!(ax_p; grid = false)
+    colsize!(fig.layout, 2, Relative(0.26))
+
+    println("Axial profile: φ(top)=$(round(phi_axis[end], digits=2)) μV, ",
+            "φ(bottom)=$(round(phi_axis[1], digits=2)) μV")
+
     display(fig)
 
     return fig
 end
 
-# Colour knobs for the apical (z > split_z) panel — see plot_rz_field docstring.
-# apical_scale:   log10 (default) | identity | sqrt
-# apical_decades: smaller ⇒ more contrast at the membrane (try 1.5–2.0)
-# apical_max:     set below the peak to saturate the hotspot; nothing ⇒ data peak
-fig = plot_rz_field(vol_grid, sol, profile;
-                    apical_scale    = log10,
-                    apical_decades  = 2.5,
-                    apical_colormap = :viridis,
-                    apical_max      = nothing,
-                    apical_min      = nothing)
+# Colour knobs live in the APICAL_* / BASAL_* / SPLIT_Z constants above.
+# Deliberately passed nothing here: an explicit keyword would override those.
+fig = plot_rz_field(vol_grid, sol, profile)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Membrane potentials
