@@ -15,7 +15,7 @@ using VoronoiFVM
 # instead of silently falling through to the default branch.
 @enum SpeciesKind Shark Placozoan
 
-const Species    = Placozoan    # Shark | Placozoan
+const Species    = Shark    # Shark | Placozoan
 const Epithelium = true     # true  → sheet carries the species' areal resistance
                             # false → sheet is transparent (plain seawater)
 
@@ -472,7 +472,14 @@ println("2D mesh: $(num_nodes(vol_grid)) nodes, $(num_cells(vol_grid)) triangles
 # ══════════════════════════════════════════════════════════════════════════════
 
 function flux!(f, u, edge, data)
-    r_mid = (edge.coord[1, 1] + edge.coord[1, 2]) / 2
+    # `edge.coord` is the FULL coordinate matrix, so it must be indexed with this
+    # edge's own global node numbers.  Writing edge.coord[1,1] / [1,2] instead
+    # yields the radii of global nodes 1 and 2 — the same two numbers for every
+    # edge — which turns the r-weighting into an overall constant that factors
+    # out, silently solving the PLANAR problem.  The symptom is that a membrane
+    # disc's conductance scales as r rather than r², so unequal apical/basal radii
+    # break the R_apical : R_basal voltage divider.
+    r_mid = (edge.coord[1, edge.node[1]] + edge.coord[1, edge.node[2]]) / 2
     f[1]  = r_mid * data.sigma_by_region[edge.region] * (u[1, 1] - u[1, 2])
 end
 
