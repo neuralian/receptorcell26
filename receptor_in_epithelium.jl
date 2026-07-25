@@ -18,6 +18,9 @@ using VoronoiFVM
 const Species    = Shark    # Shark | Placozoan
 const Epithelium = true     # true  → sheet carries the species' areal resistance
                             # false → sheet is transparent (plain seawater)
+const Kinocilium = true     # true  → a kinocilium rises from the apical membrane
+                            #         on the axis (r = 0) into the lumen
+                            # false → bare flat apical membrane (as before)
 
 # Resulting epithelium (resolved in the "Active epithelium" block below):
 #   Epithelium=false → transparent (plain seawater), either species
@@ -57,15 +60,99 @@ const r_basal  = R_bottom - bevel_radius  # flat basal  membrane patch radius
 
 const R_mid    = (R_top + R_bottom) / 2   # lateral-wall radius at mid-height (seeding)
 
+# ── Kinocilium (Kinocilium = true) ────────────────────────────────────────────
+# A thin cylindrical extension of the apical membrane, standing on the symmetry
+# axis and projecting into the lumen: cytoplasm core, wrapped in a membrane shell
+# of the same `membrane_thickness` as the rest of the cell, closed by a flat tip
+# membrane.  It PUNCHES A HOLE in the flat apical patch, which becomes the annulus
+# r ∈ [r_kino, r_apical]; the ciliary wall and tip are their own surface regions
+# (`:kino_lateral`, `:kino_tip`) and their own mesh cell region, so their membrane
+# resistivity is an independent knob.
+const kino_diameter = 0.5      # μm  outer diameter of the ciliary shaft
+const kino_length   = 5.0      # μm  height above the apical membrane plane (z = 0)
+const r_kino        = kino_diameter / 2            # outer radius, 0.25 μm
+const kino_hole     = Kinocilium ? r_kino : 0.0    # radius removed from the flat patch
+
+# ── Transduction-channel distribution on the kinocilium ───────────────────────
+# The ciliary membrane carries ONE band of transduction channels, specified as
+# fractions of the shaft length:
+#   transduction_channel_extent        what proportion of the ciliary membrane
+#                                      transduces (0 = none, 1 = all of it)
+#   transduction_channel_start_height  how far above the apical face that band
+#                                      begins — redundant when the extent is 0 or 1
+# e.g. extent 0.5 with start 0.25 → the middle half, z ∈ [0.25, 0.75]·kino_length.
+#
+# Inside the band the ciliary membrane has the same conductance PER UNIT AREA as the
+# flat apical face; outside it, the same as the cell's lateral wall (insulating).
+# Since the shell thickness is uniform, "same conductance per unit area" is simply
+# "same resistivity", so each band is a mesh cell region carrying either
+# rho_apical_shell or rho_dielectric_shell — see the shell resistivities below.
+#
+# R_apical_total is a FIXED BUDGET: it is the total resistance of the whole
+# channel-bearing apical membrane, flat annulus plus ciliary band together.  So the
+# channel density is set by the COMBINED area — moving channels out onto the cilium
+# redistributes the same conductance over a larger surface rather than adding to it,
+# and the cell's total apical resistance stays R_apical_total for every setting of
+# the two knobs below.  What changes is WHERE that conductance sits in the field.
+const transduction_channel_extent       = 0.5
+const transduction_channel_start_height = 0.5
+
+@assert 0 <= transduction_channel_extent <= 1 "extent is a proportion, in [0,1]"
+@assert 0 <= transduction_channel_start_height <= 1 "start height is a fraction, in [0,1]"
+@assert(transduction_channel_start_height + transduction_channel_extent <= 1 + 1e-12,
+        "channel band runs past the ciliary tip")
+
+const kino_zone_lo = transduction_channel_start_height * kino_length
+const kino_zone_hi = (transduction_channel_start_height +
+                      transduction_channel_extent) * kino_length
+const kino_has_channels   = Kinocilium && transduction_channel_extent > 0
+# The tip cap transduces iff the band reaches the top of the shaft.
+const kino_tip_transduces = kino_has_channels && kino_zone_hi >= kino_length - 1e-9
+
+in_channel_zone(z) = kino_has_channels &&
+                     kino_zone_lo - 1e-9 <= z <= kino_zone_hi + 1e-9
+
+# Band boundaries that fall strictly INSIDE the shaft become extra vertices on the
+# ciliary wall, listed top-down to match the direction the profile is traced.
+const kino_wall_splits = kino_has_channels ?
+    sort(filter(z -> 1e-9 < z < kino_length - 1e-9, [kino_zone_lo, kino_zone_hi]);
+         rev = true) : Float64[]
+const N_KINO_SPLITS = length(kino_wall_splits)
+# Bands of the shaft, bottom-up: [0, …splits…, kino_length].  One mesh cell region
+# each, transducing or not according to the midpoint.
+const kino_band_edges = Kinocilium ? [0.0; reverse(kino_wall_splits); kino_length] :
+                                     Float64[]
+
+# ── Membrane patch areas ──────────────────────────────────────────────────────
+# The channel-bearing apical membrane is the flat annulus (the cilium punches a hole
+# in the disc) PLUS the transducing band of the ciliary surface — wall band, and the
+# tip cap when the band reaches the top.  `area_apical_um2` is that combined area:
+# it is what the fixed R_apical_total budget is spread over, so it — not the flat
+# patch alone — sets the channel density and hence the apical shell resistivity.
+const area_apical_flat_um2 = π * (r_apical^2 - kino_hole^2)
+const area_kino_wall_um2   = Kinocilium ? 2π * r_kino * kino_length : 0.0
+const area_kino_tip_um2    = Kinocilium ? π * r_kino^2 : 0.0
+const area_kino_band_um2   = kino_has_channels ?
+    2π * r_kino * (kino_zone_hi - kino_zone_lo) +
+    (kino_tip_transduces ? area_kino_tip_um2 : 0.0) : 0.0
+
+const area_apical_um2 = area_apical_flat_um2 + area_kino_band_um2
+const area_basal_um2  = π * r_basal^2
+
 # Derived (this used to be the input): area(apical) / area(basal)
-const apical_area_ratio = (r_apical / r_basal)^2
+const apical_area_ratio = area_apical_um2 / area_basal_um2
 
 @assert 0 < bevel_radius < R_top "bevel_radius must be in (0, R_top)"
 @assert 2 * bevel_radius < H "bevel_radius too large relative to receptor_height"
 @assert 0 < r_apical <= r_basal "apical patch must not be wider than the basal patch"
+@assert kino_hole < r_apical "kinocilium must be narrower than the flat apical patch"
+@assert !Kinocilium || kino_length > 0 "kinocilium length must be positive"
 
 # ── Surface region tags ───────────────────────────────────────────────────────
 const REGION_NAMES = [
+    :kino_tip,
+    :kino_channel,
+    :kino_lateral,
     :apical_membrane,
     :apical_cap,
     :apical_bevel,
@@ -75,6 +162,9 @@ const REGION_NAMES = [
     :basal_membrane,
 ]
 const REGION_COLORS = Dict(
+    :kino_tip        => :darkviolet,
+    :kino_channel    => :magenta,
+    :kino_lateral    => :mediumseagreen,
     :apical_membrane => :crimson,
     :apical_cap      => :peachpuff,
     :apical_bevel    => :gray70,
@@ -90,13 +180,14 @@ region_id(tag::Symbol) = findfirst(==(tag), REGION_NAMES)
 const R_apical_total = 100.0e6  # Ω  (100 MΩ)
 const R_basal_total  = 25.0e6   # Ω  (25 MΩ)
 
-membrane_conductance(R_total, r) = 1 / (R_total * π * r^2)
+# Conductance per unit area of a patch of total resistance R_total and area A.
+# Led by AREA (not radius) because the kinocilium turns the apical patch into an
+# annulus — a radius alone no longer determines the area.
+membrane_conductance(R_total, area) = 1 / (R_total * area)
 
-function membrane_parameters(r_apical, r_basal)
-    area_apical = π * r_apical^2
-    area_basal  = π * r_basal^2
-    g_apical = membrane_conductance(R_apical_total, r_apical)
-    g_basal  = membrane_conductance(R_basal_total,  r_basal)
+function membrane_parameters(area_apical, area_basal)
+    g_apical = membrane_conductance(R_apical_total, area_apical)
+    g_basal  = membrane_conductance(R_basal_total,  area_basal)
     @assert isapprox(1 / (g_apical * area_apical), R_apical_total; rtol = 1e-9)
     @assert isapprox(1 / (g_basal  * area_basal),  R_basal_total;  rtol = 1e-9)
     effective_specific_R_apical = R_apical_total * area_apical / 1e8
@@ -110,8 +201,8 @@ end
 # epithelium (which sits at z = -H).  The solved/plotted domain runs from this
 # plane up to the upper voltage reference plane at z = z_lumen_ref.
 const z_ref_depth   = 5.0
-const z_ref         = -H - z_ref_depth     # = -20 μm  (ground plane)
-const z_lumen_ref   = 25.0                 #           (lumen voltage reference)
+const z_ref         = -H - z_ref_depth     # = -20 μm  (ground/basal reference plane)
+const z_lumen_ref   = 25.0                 #           (lumen reference plane)
 const V_lumen_ref   = -100e-6    # V, negative → E field points +z
 
 # Receptors tile the epithelium, so model ONE cell of a periodic array rather than
@@ -152,6 +243,8 @@ const transparent_epithelium      = rho_seawater_Ωcm * (H / CM_TO_UM)   # Ω·c
 # (The cell's insulating lateral wall blocks radial current, so matching the
 # *total* column resistance is what makes the current uniform, even though the
 # potential profile down a cell column differs from one down the sheet.)
+# The cell's apical FOOTPRINT (not its membrane area): what a column of the sheet has
+# to match is the resistance of a column of cell, per unit area of epithelium.
 const A_patch_cm2 = π * r_apical^2 / 1e8                # cm²  (μm² → cm²)
 const placozoan_epithelium_resistance =
     (R_apical_total + R_basal_total) * A_patch_cm2 +
@@ -182,6 +275,10 @@ const sigma_epithelium   = 1 / rho_epithelium
 const membrane_thickness = 0.1   # μm
 const dielectric_factor  = 1.0e3
 @assert membrane_thickness < bevel_radius
+# The ciliary shaft must be wide enough for a lumen inside its membrane shell, and
+# short enough to stay well below the lumen reference plane.
+@assert !Kinocilium || membrane_thickness < r_kino / 2
+@assert !Kinocilium || kino_length + 2membrane_thickness < z_lumen_ref
 
 """
     receptor_profile(; radius_top, radius_bottom, height, bevel, z_top, ra, rb)
@@ -191,15 +288,47 @@ Meridian (r, z) profile traced from apical pole (r=0, z=z_top) to basal pole
 `radius_bottom` (basal), giving a truncated-cone / flask shape.  Used directly
 as the 2D mesh boundary (no revolution).
 Returns `(pts, tags)` where `tags[i]` labels the segment from `pts[i]` to `pts[i+1]`.
+
+With `kino_r > 0` the trace instead starts at the KINOCILIUM tip pole
+(r=0, z=z_top+kino_len), runs out along the tip membrane, down the ciliary wall to
+the apical plane, and only then out across the (now annular) apical membrane.
+`kino_splits` lists ABSOLUTE z heights at which to plant extra vertices on the
+ciliary wall, top-down: the transduction-band boundaries, plus (on the inner,
+cytoplasm-side trace) z = 0 so the mesh can carry a partition facet separating the
+ciliary shell from the flat apical shell.  Because the splits are absolute, the
+outer and inner traces get matching vertices at the same index, and a partition
+facet is just a straight line between the two.
+
+Wall segments are tagged `:kino_channel` or `:kino_lateral` by whether their
+midpoint lies in the transduction band.  (On the inner trace the midpoints sit one
+membrane thickness low, but those tags are discarded — only the outer surface is
+tagged as a boundary region.)
 """
 function receptor_profile(; radius_top = R_top, radius_bottom = R_bottom,
                             height = H, bevel = bevel_radius,
-                            z_top = 0.0, ra = r_apical, rb = r_basal)
+                            z_top = 0.0, ra = r_apical, rb = r_basal,
+                            kino_r = kino_hole, kino_len = kino_length,
+                            kino_splits = kino_wall_splits)
     b = bevel
     pts  = Tuple{Float64,Float64}[]
     tags = Symbol[]
 
-    push!(pts, (0.0, z_top))
+    if kino_r > 0
+        push!(pts, (0.0,    z_top + kino_len))
+        push!(pts, (kino_r, z_top + kino_len))
+        push!(tags, kino_tip_transduces ? :kino_channel : :kino_tip)
+
+        z_prev = z_top + kino_len
+        for z_s in kino_splits          # strictly descending, inside the shaft
+            push!(pts, (kino_r, z_s))
+            push!(tags, in_channel_zone((z_prev + z_s) / 2) ? :kino_channel : :kino_lateral)
+            z_prev = z_s
+        end
+        push!(pts, (kino_r, z_top))
+        push!(tags, in_channel_zone((z_prev + z_top) / 2) ? :kino_channel : :kino_lateral)
+    else
+        push!(pts, (0.0, z_top))
+    end
 
     if ra < radius_top - b - 1e-9
         push!(pts, (ra,             z_top)); push!(tags, :apical_membrane)
@@ -237,68 +366,172 @@ end
 # ── Build profiles ────────────────────────────────────────────────────────────
 profile, tags = receptor_profile()
 
+# The inner (cytoplasm-side) profile is the outer one offset inward by one membrane
+# thickness everywhere.  For the cilium that means a narrower shaft (r_kino − t) but
+# the SAME `kino_len`: the inner trace starts one thickness lower (z_top = −t) and
+# ends one thickness lower at the tip, so the height of the shaft is unchanged.
 inner_profile, _ = receptor_profile(
     radius_top    = R_top    - membrane_thickness,
     radius_bottom = R_bottom - membrane_thickness,
     height        = H        - 2membrane_thickness,
     bevel         = bevel_radius - membrane_thickness,
     z_top         = -membrane_thickness,
+    kino_r        = Kinocilium ? r_kino - membrane_thickness : 0.0,
+    kino_splits   = Kinocilium ? [kino_wall_splits; 0.0] : Float64[],
 )
 
+# Landmark vertex indices.  Without a kinocilium the apical rim (r_apical, z_top) is
+# the second point of each trace.  With one, both traces begin with the tip pole and
+# tip rim, then one vertex per split; the inner trace carries one extra split (z = 0).
+# The shared splits land at the SAME index in both traces, which is what lets a
+# partition facet be drawn as inner_idx[k] → outer_idx[k].
+const IDX_RIM_OUTER  = Kinocilium ? N_KINO_SPLITS + 4 : 2   # (r_apical, 0)
+const IDX_RIM_INNER  = Kinocilium ? N_KINO_SPLITS + 5 : 2   # (r_apical, -t)
+const IDX_KINO_OUTER = N_KINO_SPLITS + 3   # (r_kino,     0)  shaft base — Kinocilium only
+const IDX_KINO_INNER = N_KINO_SPLITS + 3   # (r_kino - t, 0)  z=0 split  — Kinocilium only
+same_point(p, q) = isapprox(p[1], q[1]; atol = 1e-9) && isapprox(p[2], q[2]; atol = 1e-9)
+@assert same_point(profile[IDX_RIM_OUTER],       (r_apical, 0.0))
+@assert same_point(inner_profile[IDX_RIM_INNER], (r_apical, -membrane_thickness))
+@assert !Kinocilium || same_point(profile[IDX_KINO_OUTER],
+                                  (r_kino, 0.0))
+@assert !Kinocilium || same_point(inner_profile[IDX_KINO_INNER],
+                                  (r_kino - membrane_thickness, 0.0))
+# Shared band-boundary vertices must coincide in r-offset and sit at equal z, so the
+# partition facets are horizontal.
+for k in 1:N_KINO_SPLITS
+    @assert same_point(profile[2 + k],       (r_kino, kino_wall_splits[k]))
+    @assert same_point(inner_profile[2 + k], (r_kino - membrane_thickness, kino_wall_splits[k]))
+end
+
 println("Species = $(Species)   |   Epithelium switch = $(Epithelium)   |   ",
-        "sheet = $(epithelium_label)")
+        "Kinocilium = $(Kinocilium)   |   sheet = $(epithelium_label)")
 println("Domain: z ∈ [$(z_ref), $(z_lumen_ref)] μm  (ground plane $(z_ref_depth) μm ",
         "below the basal epithelium at z = $(-H))")
 println("Receptor cell ($(R_top ≈ R_bottom ? "cylinder" : "truncated cone")): ",
         "apical Ø=$(apical_diameter) μm, basal Ø=$(basal_diameter) μm, ",
         "height=$(receptor_height) μm, bevel=$(bevel_radius) μm")
 println("Membrane patches (flat faces, inset by the bevel): ",
-        "Ø_apical=$(2r_apical) μm, Ø_basal=$(2r_basal) μm ",
+        "Ø_apical=$(2r_apical) μm$(Kinocilium ? " (annulus, Ø_hole=$(2r_kino) μm)" : "")",
+        ", Ø_basal=$(2r_basal) μm ",
         "→ area ratio apical/basal = $(round(apical_area_ratio, digits=3))")
+if Kinocilium
+    println("Kinocilium: Ø=$(kino_diameter) μm, length=$(kino_length) μm on the axis, ",
+            "tip at z=$(kino_length) μm")
+    println("  surface: wall $(round(area_kino_wall_um2, digits=3)) μm² + tip ",
+            "$(round(area_kino_tip_um2, digits=3)) μm² = ",
+            "$(round(area_kino_wall_um2 + area_kino_tip_um2, digits=3)) μm², vs flat ",
+            "apical annulus $(round(area_apical_flat_um2, digits=3)) μm²")
+    println("  transduction band: extent=$(transduction_channel_extent), ",
+            "start=$(transduction_channel_start_height) → z ∈ ",
+            kino_has_channels ? "[$(kino_zone_lo), $(kino_zone_hi)] μm" : "∅ (no channels)",
+            kino_tip_transduces ? " + tip cap" : "")
+    if kino_has_channels
+        # Fixed budget: the band takes a SHARE of the apical conductance, set purely
+        # by its share of the channel-bearing area.  Nothing is added.
+        share = area_kino_band_um2 / area_apical_um2
+        println("  band area $(round(area_kino_band_um2, digits=3)) μm² = ",
+                "$(round(100area_kino_band_um2/(area_kino_wall_um2+area_kino_tip_um2), digits=1))% ",
+                "of the ciliary membrane, and $(round(100share, digits=1))% of the ",
+                "$(round(area_apical_um2, digits=3)) μm² channel-bearing apical membrane")
+        println("  → of the fixed $(R_apical_total/1e6) MΩ apical budget the cilium ",
+                "carries $(round(100share, digits=1))% of the conductance ",
+                "($(round(R_apical_total/share/1e6, digits=1)) MΩ on its own), the flat ",
+                "annulus the remaining $(round(100(1-share), digits=1))% ",
+                "($(round(R_apical_total/(1-share)/1e6, digits=1)) MΩ)")
+    end
+end
 println("Epithelium barrier: z ∈ [$(-H), 0] μm, r ∈ [cell wall, $(domain_radius)] μm")
 println("Periodic array: receptor spacing $(cell_spacing) μm → unit cell r ≤ ",
         "$(domain_radius) μm with zero radial current (J vertical) at the edge")
 
-membrane = membrane_parameters(r_apical, r_basal)
-println("Apical: R_total=$(R_apical_total/1e9) GΩ, area=$(round(membrane.area_apical,digits=3)) μm², ",
-        "eff. specific R=$(round(membrane.effective_specific_R_apical,digits=1)) Ω·cm²")
+membrane = membrane_parameters(area_apical_um2, area_basal_um2)
+println("Apical: R_total=$(R_apical_total/1e9) GΩ over ",
+        "area=$(round(membrane.area_apical,digits=3)) μm²",
+        kino_has_channels ? " (flat $(round(area_apical_flat_um2,digits=3)) + ciliary band " *
+                            "$(round(area_kino_band_um2,digits=3)))" : "",
+        ", eff. specific R=$(round(membrane.effective_specific_R_apical,digits=1)) Ω·cm²")
 println("Basal:  R_total=$(R_basal_total/1e9) GΩ, area=$(round(membrane.area_basal,digits=3)) μm², ",
         "eff. specific R=$(round(membrane.effective_specific_R_basal,digits=1)) Ω·cm²")
 
 # ── 2D profile visualization (meridian cross-section) ────────────────────────
-let
-    fig = Figure(size = (600, 600))
-    ax  = Axis(fig[1, 1]; xlabel = "r (μm)", ylabel = "z (μm)", aspect = DataAspect(),
-        title = "Receptor cell in epithelium — meridian profile")
+geometry_fig = let
+    # Draws the meridian section into `ax`, mirrored about the axis.  `lw` is turned
+    # down for the zoom panel, where the 0.1 μm shell would otherwise be swamped by
+    # the line width itself.
+    function draw_section!(ax; lw = 3)
+        for i in 1:length(profile)-1
+            r1, z1 = profile[i];  r2, z2 = profile[i+1]
+            lines!(ax, [r1, r2], [z1, z2]; color = REGION_COLORS[tags[i]], linewidth = lw)
+            lines!(ax, [-r1, -r2], [z1, z2]; color = REGION_COLORS[tags[i]], linewidth = lw)
+        end
 
-    for i in 1:length(profile)-1
-        r1, z1 = profile[i];  r2, z2 = profile[i+1]
-        lines!(ax, [r1, r2], [z1, z2]; color = REGION_COLORS[tags[i]], linewidth = 3)
-        lines!(ax, [-r1, -r2], [z1, z2]; color = REGION_COLORS[tags[i]], linewidth = 3)
+        # Cytoplasm-side (inner) profile, dotted: shows the membrane shell thickness,
+        # including the lumen running up the inside of the ciliary shaft.
+        lines!(ax, [ p[1] for p in inner_profile], [p[2] for p in inner_profile];
+               color = :gray50, linewidth = 1, linestyle = :dot)
+        lines!(ax, [-p[1] for p in inner_profile], [p[2] for p in inner_profile];
+               color = :gray50, linewidth = 1, linestyle = :dot)
+
+        # Epithelium barrier top (z=0) and bottom (z=-H) surfaces
+        lines!(ax, [ r_apical,  domain_radius], [0.0, 0.0]; color = :purple, linewidth = lw)
+        lines!(ax, [-r_apical, -domain_radius], [0.0, 0.0]; color = :purple, linewidth = lw)
+        lines!(ax, [ r_basal,   domain_radius], [-H, -H];   color = :purple, linewidth = lw)
+        lines!(ax, [-r_basal,  -domain_radius], [-H, -H];   color = :purple, linewidth = lw)
     end
 
-    # Epithelium barrier top (z=0) and bottom (z=-H) surfaces
-    lines!(ax, [ r_apical,  domain_radius], [0.0, 0.0]; color = :purple, linewidth = 3)
-    lines!(ax, [-r_apical, -domain_radius], [0.0, 0.0]; color = :purple, linewidth = 3)
-    lines!(ax, [ r_basal,   domain_radius], [-H, -H];   color = :purple, linewidth = 3)
-    lines!(ax, [-r_basal,  -domain_radius], [-H, -H];   color = :purple, linewidth = 3)
+    fig = Figure(size = (950, 640))
+    ax  = Axis(fig[1, 1]; xlabel = "r (μm)", ylabel = "z (μm)", aspect = DataAspect(),
+        title = "Receptor cell in epithelium — meridian profile",
+        subtitle = "$(Species) · kinocilium: " *
+                   (Kinocilium ? "Ø$(kino_diameter) × $(kino_length) μm · channels: " *
+                       (kino_has_channels ?
+                        "extent $(transduction_channel_extent), start $(transduction_channel_start_height) " *
+                        "→ z ∈ [$(kino_zone_lo), $(kino_zone_hi)] μm" : "none") : "none"),
+        subtitlesize = 11)
+
+    draw_section!(ax)
 
     lines!(ax,
         [0, domain_radius, domain_radius, -domain_radius, -domain_radius, 0],
         [z_lumen_ref, z_lumen_ref, z_ref, z_ref, z_lumen_ref, z_lumen_ref];
         color = :gray40, linewidth = 1, linestyle = :dash)
 
-    Legend(fig[1, 2],
-        [LineElement(color = REGION_COLORS[n], linewidth = 3) for n in REGION_NAMES],
-        string.(REGION_NAMES), "Surface regions"; framevisible = false)
+    # Zoom panel on the apical end.  At full scale the cilium is 0.5 μm across in a
+    # 45 μm tall scene — a hairline — so the shaft, its membrane shell and the hole
+    # it punches in the apical patch are only legible blown up.
+    zw = Kinocilium ? 4r_kino : r_apical
+    zlo, zhi = -1.0, Kinocilium ? kino_length + 0.6 : 1.0
+    ax_zoom = Axis(fig[1, 2]; xlabel = "r (μm)", ylabel = "z (μm)", aspect = DataAspect(),
+        title = Kinocilium ? "apical end (zoom)" : "apical end (zoom, no kinocilium)",
+        titlesize = 12, xlabelsize = 11, ylabelsize = 11,
+        xticklabelsize = 9, yticklabelsize = 9)
+    draw_section!(ax_zoom; lw = 2)
+    if kino_has_channels
+        hlines!(ax_zoom, [kino_zone_lo, kino_zone_hi];
+                color = (:magenta, 0.4), linestyle = :dash, linewidth = 1)
+    end
+    limits!(ax_zoom, -zw, zw, zlo, zhi)
+
+    # Outline of the zoom window on the full view
+    lines!(ax, [-zw, zw, zw, -zw, -zw], [zlo, zlo, zhi, zhi, zlo];
+           color = :gray20, linewidth = 1)
+
+    shown = [n for n in REGION_NAMES if n in tags]   # drop :kino_* when switched off
+    Legend(fig[1, 3],
+        [LineElement(color = REGION_COLORS[n], linewidth = 3) for n in shown],
+        string.(shown), "Surface regions"; framevisible = false)
+    colsize!(fig.layout, 1, Relative(0.4))
 
     display(fig)
+    fig
 end
+save("receptor_geometry.png", geometry_fig)
 
 # ── Facet / cell region markers ───────────────────────────────────────────────
 const FACET_INNER_SHELL    = 20
 const FACET_WALL_APICAL    = 21
 const FACET_WALL_BASAL     = 22
+const FACET_WALL_KINO      = 23   # z = 0 partition: ciliary shell | apical shell
 const FACET_EPI_TOP        = 30   # z = 0  interface: apical seawater | epithelium
 const FACET_EPI_BOTTOM     = 31   # z = -H interface: epithelium | basal seawater
 const FACET_AXIS           = 100
@@ -312,11 +545,24 @@ const CELLREGION_BASAL_SHELL      = 3
 const CELLREGION_DIELECTRIC_SHELL = 4
 const CELLREGION_SEAWATER         = 5
 const CELLREGION_EPITHELIUM       = 6
+const CELLREGION_KINO_PASSIVE     = 7   # ciliary membrane outside the transduction band
+const CELLREGION_KINO_CHANNEL     = 8   # ciliary membrane inside  the transduction band
 
 # ── Shell resistivities ───────────────────────────────────────────────────────
+# `membrane.area_apical` is the COMBINED channel-bearing area (flat annulus + ciliary
+# band), so this resistivity is the one channel density that spends the fixed
+# R_apical_total budget across both — which is why the transducing ciliary band takes
+# exactly the same value.  Redistributing channels onto the cilium therefore dilutes
+# the density (ρ rises with the total area) instead of adding conductance.
 rho_apical_shell     = (R_apical_total * membrane.area_apical) / membrane_thickness
 rho_basal_shell      = (R_basal_total  * membrane.area_basal)  / membrane_thickness
 rho_dielectric_shell = dielectric_factor * min(rho_apical_shell, rho_basal_shell)
+
+# Kinocilium membrane, band by band: transducing bands share the apical shell's
+# resistivity; outside the band the membrane is the lateral wall's insulating
+# dielectric.  Which bands are which is set by the transduction_channel_* knobs.
+rho_kino_channel = rho_apical_shell
+rho_kino_passive = rho_dielectric_shell
 
 # NB: rho_epithelium / sigma_epithelium are set near the top of the script,
 # alongside the other bulk resistivities — they are an independent knob, no
@@ -324,15 +570,22 @@ rho_dielectric_shell = dielectric_factor * min(rho_apical_shell, rho_basal_shell
 sigma_apical_shell     = 1 / rho_apical_shell
 sigma_basal_shell      = 1 / rho_basal_shell
 sigma_dielectric_shell = 1 / rho_dielectric_shell
+sigma_kino_passive     = 1 / rho_kino_passive
+sigma_kino_channel     = 1 / rho_kino_channel
 
 sigma_by_region = [sigma_cytoplasm, sigma_apical_shell, sigma_basal_shell,
-                   sigma_dielectric_shell, sigma_seawater, sigma_epithelium]
+                   sigma_dielectric_shell, sigma_seawater, sigma_epithelium,
+                   sigma_kino_passive, sigma_kino_channel]
 
 println()
 println("Shell / barrier resistivities:")
 println("  apical:     ρ=$(round(rho_apical_shell/CM_TO_UM/1e6,digits=1)) MΩ·cm")
 println("  basal:      ρ=$(round(rho_basal_shell/CM_TO_UM/1e6,digits=1)) MΩ·cm")
 println("  dielectric: ρ=$(round(rho_dielectric_shell/CM_TO_UM/1e6,digits=1)) MΩ·cm")
+Kinocilium &&
+println("  kinocilium: ρ=$(round(rho_kino_passive/CM_TO_UM/1e6,digits=1)) MΩ·cm passive ",
+        "(= lateral wall) / $(round(rho_kino_channel/CM_TO_UM/1e6,digits=1)) MΩ·cm ",
+        "transducing (= apical face)")
 # Epithelium led by its areal (transepithelial) resistance, since that is both how
 # it is specified above and how epithelia are characterised (cf. TEER).
 # Real epithelia: ~10-100 Ω·cm² leaky, ~1-10 kΩ·cm² tight.
@@ -387,11 +640,11 @@ E_bot = point!(builder, domain_radius, -H)    # z = -H on right edge
 # Cell profile vertices
 outer_idx = [point!(builder, p[1], p[2]) for p in profile]
 inner_idx = [point!(builder, p[1], p[2]) for p in inner_profile]
-# outer_idx[1]     = apical pole        (0,  0)
+# outer_idx[1]     = apical pole        (0,  0)  — or the CILIARY TIP pole (0, kino_length)
 # outer_idx[end]   = basal pole         (0, -H)
-# outer_idx[2]     = apical rim         (r_apical,  0)        ← apical partition wall / epi top
+# outer_idx[IDX_RIM_OUTER] = apical rim (r_apical,  0)        ← apical partition wall / epi top
 # outer_idx[end-1] = basal rim          (r_basal,  -H)        ← basal partition wall / epi bottom
-# inner_idx[1]     = inner apical pole  (0, -membrane_thickness)
+# inner_idx[1]     = inner apical pole  (0, -membrane_thickness) — or inner ciliary tip
 # inner_idx[end]   = inner basal pole   (0, -(H-membrane_thickness))
 
 # Domain boundary
@@ -426,14 +679,25 @@ end
 
 # Partition walls splitting the shell into apical / dielectric / basal
 facetregion!(builder, FACET_WALL_APICAL)
-facet!(builder, [outer_idx[2], inner_idx[2]])
+facet!(builder, [outer_idx[IDX_RIM_OUTER], inner_idx[IDX_RIM_INNER]])
 
 facetregion!(builder, FACET_WALL_BASAL)
 facet!(builder, [outer_idx[end-1], inner_idx[end-1]])
 
+# Ciliary partitions: z = 0 closes off the shaft's shell from the flat apical shell,
+# and each transduction-band boundary splits the shaft's shell again, so every band
+# is its own cell region and can carry its own membrane resistivity.
+if Kinocilium
+    facetregion!(builder, FACET_WALL_KINO)
+    facet!(builder, [inner_idx[IDX_KINO_INNER], outer_idx[IDX_KINO_OUTER]])
+    for k in 1:N_KINO_SPLITS
+        facet!(builder, [inner_idx[2 + k], outer_idx[2 + k]])
+    end
+end
+
 # Epithelium slab: horizontal interfaces from the cell rim to the domain edge
 facetregion!(builder, FACET_EPI_TOP)
-facet!(builder, [outer_idx[2], E_top])       # z = 0,  apical rim → edge
+facet!(builder, [outer_idx[IDX_RIM_OUTER], E_top])   # z = 0,  apical rim → edge
 
 facetregion!(builder, FACET_EPI_BOTTOM)
 facet!(builder, [outer_idx[end-1], E_bot])   # z = -H, basal rim → edge
@@ -443,7 +707,20 @@ cellregion!(builder, CELLREGION_CYTOPLASM);        maxvolume!(builder, maxvol_cy
 regionpoint!(builder, 0.1, -H / 2)
 
 cellregion!(builder, CELLREGION_APICAL_SHELL);     maxvolume!(builder, maxvol_shell)
-regionpoint!(builder, r_apical / 2, -membrane_thickness / 2)
+regionpoint!(builder, (kino_hole + r_apical) / 2, -membrane_thickness / 2)
+
+# Ciliary shell, one seed per band of the wall r ∈ [r_kino−t, r_kino].  The tip cap
+# is joined to the topmost band at the corner, so that band's seed claims it too —
+# which is exactly the intended rule: the tip transduces iff the band reaches the top.
+if Kinocilium
+    for i in 1:length(kino_band_edges)-1
+        z_mid = (kino_band_edges[i] + kino_band_edges[i+1]) / 2
+        cellregion!(builder, in_channel_zone(z_mid) ? CELLREGION_KINO_CHANNEL :
+                                                      CELLREGION_KINO_PASSIVE)
+        maxvolume!(builder, maxvol_shell)
+        regionpoint!(builder, r_kino - membrane_thickness / 2, z_mid)
+    end
+end
 
 cellregion!(builder, CELLREGION_BASAL_SHELL);      maxvolume!(builder, maxvol_shell)
 regionpoint!(builder, r_basal / 2, -(H - membrane_thickness / 2))
@@ -849,22 +1126,27 @@ function nearest_node_value(vol_grid, sol, r, z)
 end
 
 """
-    membrane_potential(vol_grid, sol; r_patch, z_outer, z_inner, label)
+    membrane_potential(vol_grid, sol; r_patch, z_outer, z_inner, label, r_hole, r_probe)
 
 Transmembrane potential across a membrane patch: seawater-side (z_outer) minus
-cytoplasm-side (z_inner). Reports both the on-axis center value and the average
-over all mesh nodes within r_patch of the axis at each face.
+cytoplasm-side (z_inner). Reports both a single-point value at radius `r_probe`
+(the axis by default) and the average over all mesh nodes of the patch,
+r ∈ [`r_hole`, `r_patch`], at each face.
+
+`r_hole` is nonzero for the apical patch when a kinocilium punches it out; there the
+axis is cytoplasm, not membrane, so `r_probe` must sit inside the annulus instead.
 """
-function membrane_potential(vol_grid, sol; r_patch, z_outer, z_inner, label)
+function membrane_potential(vol_grid, sol; r_patch, z_outer, z_inner, label,
+                            r_hole = 0.0, r_probe = 0.0)
     coord = vol_grid[Coordinates]
     r = coord[1, :]
     z = coord[2, :]
 
-    v_outer_c, d_outer = nearest_node_value(vol_grid, sol, 0.0, z_outer)
-    v_inner_c, d_inner = nearest_node_value(vol_grid, sol, 0.0, z_inner)
+    v_outer_c, d_outer = nearest_node_value(vol_grid, sol, r_probe, z_outer)
+    v_inner_c, d_inner = nearest_node_value(vol_grid, sol, r_probe, z_inner)
 
-    outer_mask = (abs.(z .- z_outer) .< 1e-6) .& (r .<= r_patch + 1e-6)
-    inner_mask = (abs.(z .- z_inner) .< 1e-6) .& (r .<= r_patch + 1e-6)
+    outer_mask = (abs.(z .- z_outer) .< 1e-6) .& (r .<= r_patch + 1e-6) .& (r .>= r_hole - 1e-6)
+    inner_mask = (abs.(z .- z_inner) .< 1e-6) .& (r .<= r_patch + 1e-6) .& (r .>= r_hole - 1e-6)
     v_outer_avg = sum(sol[1, outer_mask]) / count(outer_mask)
     v_inner_avg = sum(sol[1, inner_mask]) / count(inner_mask)
 
@@ -872,8 +1154,8 @@ function membrane_potential(vol_grid, sol; r_patch, z_outer, z_inner, label)
     ΔV_avg    = v_outer_avg - v_inner_avg
 
     println("$label membrane potential (seawater-side minus cytoplasm-side):")
-    println("  at axis center: $(round(ΔV_center*1e6, digits=2)) μV",
-            "  (nearest nodes $(round(d_outer,digits=4))/$(round(d_inner,digits=4)) μm from exact pole)")
+    println("  at r = $(round(r_probe, digits=3)) μm: $(round(ΔV_center*1e6, digits=2)) μV",
+            "  (nearest nodes $(round(d_outer,digits=4))/$(round(d_inner,digits=4)) μm from the probe point)")
     println("  patch average:  $(round(ΔV_avg*1e6, digits=2)) μV",
             "  ($(count(outer_mask)) outer / $(count(inner_mask)) inner nodes)")
     return (; ΔV_center, ΔV_avg)
@@ -881,7 +1163,8 @@ end
 
 println()
 apical = membrane_potential(vol_grid, sol;
-    r_patch = r_apical, z_outer = 0.0,  z_inner = -membrane_thickness,        label = "Apical")
+    r_patch = r_apical, z_outer = 0.0,  z_inner = -membrane_thickness,        label = "Apical",
+    r_hole  = kino_hole, r_probe = (kino_hole + r_apical) / 2)
 basal  = membrane_potential(vol_grid, sol;
     r_patch = r_basal,  z_outer = -H,   z_inner = -(H - membrane_thickness),  label = "Basal")
 
